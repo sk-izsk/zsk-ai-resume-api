@@ -1,6 +1,7 @@
 import json
 import unittest
 from unittest.mock import AsyncMock, patch
+from types import SimpleNamespace
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -12,7 +13,8 @@ class StreamProbeTest(unittest.TestCase):
     def test_five_events_have_one_second_delays_and_no_cache(self):
         app = FastAPI()
         app.include_router(router)
-        with patch("app.stream_probe.asyncio.sleep", new_callable=AsyncMock) as sleep:
+        sleep = AsyncMock()
+        with patch("app.stream_probe.asyncio", SimpleNamespace(sleep=sleep)):
             response = TestClient(app).get("/health/stream")
         self.assertEqual(response.status_code, 200)
         self.assertTrue(response.headers["content-type"].startswith("text/event-stream"))

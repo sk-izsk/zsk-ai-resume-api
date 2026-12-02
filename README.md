@@ -47,7 +47,7 @@ python -m unittest discover -s tests
 Chat:
 
 ```bash
-curl -X POST http://localhost:8000/chat \
+curl -N -X POST http://localhost:8000/chat/stream \
   -H "Content-Type: application/json" \
   -d '{"message":"What are Zeeshan strongest React projects?"}'
 ```
@@ -136,7 +136,7 @@ browser rendering. Pass custom endpoint URLs to check a local server or another 
 
 ## Streaming chat
 
-`POST /chat/stream` accepts the same JSON message as `/chat` and returns SSE data
+`POST /chat/stream` accepts a JSON body such as `{"message":"React experience?"}` and returns SSE data
 events with a `type` discriminator: `start`, `delta` (`text`), `complete` (the
 ChatResponse fields), or `error` (`code`, `remaining`, `reset_in_seconds`). An EOF
 without `complete` is incomplete output. Usage and final stream events include
