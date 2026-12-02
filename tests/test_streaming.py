@@ -1,10 +1,17 @@
 import asyncio
 import json
+import os
 import unittest
 from contextlib import aclosing
 from unittest.mock import AsyncMock, patch
 
-from test_chat_limit import main, FakeRedis, make_settings
+os.environ.setdefault("GROQ_API_KEY", "test")
+os.environ.setdefault("UPSTASH_REDIS_REST_URL", "https://example.com")
+os.environ.setdefault("UPSTASH_REDIS_REST_TOKEN", "test")
+os.environ.setdefault("PORTFOLIO_PROFILE_URL", "https://example.com/profile.json")
+
+from app import main
+from test_rate_limit import FakeRedis, make_settings
 from fastapi.testclient import TestClient
 from app.prompt import AiReply
 from app.schemas import ChatRequest, ChatResponse
@@ -87,14 +94,15 @@ class ChatStreamTest(unittest.TestCase):
             self.addCleanup(item.stop)
         self.client = TestClient(main.app)
 
-    def ask(self, fail=False, before_text=False):
+    def ask(self, fail=False, before_text=False, reply=None):
+        reply = reply or AiReply(answer="React", sources=["skills"], blocked=False)
         async def stream(*args):
             if before_text:
                 raise LLMUnavailableError('down')
-            yield {'type': 'delta', 'text': 'React'}
+            yield {'type': 'delta', 'text': reply.answer}
             if fail:
                 raise LLMUnavailableError('interrupted')
-            yield {'type': 'result', 'reply': AiReply(answer='React', sources=['skills'], blocked=False), 'provider': 'google'}
+            yield {'type': 'result', 'reply': reply, 'provider': 'google'}
         with patch.object(main, 'stream_answer', stream):
             return self.client.post('/chat/stream', json={'message': 'React?'})
 
@@ -142,6 +150,56 @@ class ChatStreamTest(unittest.TestCase):
         for _ in range(3):
             self.assertEqual(self.ask().status_code, 200)
         self.assertEqual(self.ask().status_code, 429)
+
+    def test_legacy_json_endpoint_is_removed(self):
+        response = self.client.post('/chat', json={'message': 'React?'})
+        self.assertEqual(response.status_code, 404)
+        self.assertNotIn('/chat', self.client.get('/openapi.json').json()['paths'])
+
+    def test_refusals_consume_attempts_but_provider_failures_refund(self):
+        reply = AiReply(answer='This is outside my expertise.', sources=[], blocked=True)
+        refused = parse_events(self.ask(reply=reply).text)[-1]
+        failed = parse_events(self.ask(before_text=True).text)[-1]
+        answered = parse_events(self.ask().text)[-1]
+        self.assertTrue(refused['blocked'])
+        self.assertEqual(refused['remaining'], 2)
+        self.assertEqual(failed['remaining'], 2)
+        self.assertEqual(answered['remaining'], 1)
+
+    def test_refusal_prefix_is_detected_even_if_model_forgot_flag(self):
+        reply = AiReply(answer='This is outside my expertise. I can only answer...', sources=[], blocked=False)
+        refused = parse_events(self.ask(reply=reply).text)[-1]
+        self.assertTrue(refused['blocked'])
+        self.assertEqual(refused['remaining'], 2)
+
+    def test_fourth_refusal_is_rate_limited(self):
+        reply = AiReply(answer='Outside my expertise.', sources=[], blocked=True)
+        for _ in range(3):
+            self.assertEqual(self.ask(reply=reply).status_code, 200)
+        self.assertEqual(self.ask(reply=reply).status_code, 429)
+
+    def test_usage_reads_do_not_consume_attempts(self):
+        self.ask()
+        first = self.client.get('/usage').json()
+        second = self.client.get('/usage').json()
+        self.assertEqual(first, second)
+        self.assertEqual(first['remaining'], 2)
+        self.assertTrue(first['allowed'])
+        self.assertEqual(first['reset_in_seconds'], 3600)
+
+    def test_usage_reports_zero_after_limit(self):
+        for _ in range(3):
+            self.ask()
+        usage = self.client.get('/usage').json()
+        self.assertEqual(usage['remaining'], 0)
+        self.assertFalse(usage['allowed'])
+
+    def test_profile_failure_refunds_reservation(self):
+        with patch.object(main, 'get_profile', AsyncMock(side_effect=RuntimeError('profile down'))):
+            failed = parse_events(self.ask().text)[-1]
+        self.assertEqual(failed['type'], 'error')
+        self.assertEqual(failed['remaining'], 3)
+        self.assertEqual(parse_events(self.ask().text)[-1]['remaining'], 2)
 
     def test_stream_preflight_allows_production_origin(self):
         response = self.client.options('/chat/stream', headers={

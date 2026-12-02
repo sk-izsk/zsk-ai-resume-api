@@ -7,7 +7,7 @@ import anyio
 from fastapi.responses import StreamingResponse
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.cache import get_cached_answer, set_cached_answer
@@ -86,39 +86,6 @@ async def health(deep: bool = False) -> dict[str, str]:
 async def usage(request: Request) -> RateLimitState:
     """The visitor's remaining requests, read without using one, so the site remembers across reloads."""
     return await peek_usage(redis, settings, client_ip(request, settings.netlify_proxy_secret))
-
-
-@app.post("/chat", response_model=ChatResponse)
-async def chat(payload: ChatRequest, request: Request, response: Response) -> ChatResponse:
-    ip = client_ip(request, settings.netlify_proxy_secret)
-    limit = await reserve_request(redis, settings, ip)
-    if not limit.allowed:
-        raise HTTPException(
-            status_code=429,
-            detail={
-                "message": "Rate limit exceeded",
-                "remaining": limit.remaining,
-                "reset_in_seconds": limit.reset_in_seconds,
-            },
-        )
-
-    # Any LLM reply (answer or off-topic refusal) uses up a request; only failures give it back.
-    outcome: Outcome = "failed"
-    try:
-        chat_response = await answer_question(payload.message)
-        outcome = "refusal" if chat_response.is_refusal else "answer"
-    finally:
-        limit = await settle_request(redis, settings, ip, outcome)
-
-    response.headers["X-LLM-Provider"] = chat_response.provider or "cache"
-    return chat_response.model_copy(
-        update={
-            "blocked": outcome == "refusal",
-            "rate_limit_enabled": settings.rate_limit_enabled,
-            "remaining": limit.remaining,
-            "reset_in_seconds": limit.reset_in_seconds,
-        }
-    )
 
 
 async def answer_question(message: str) -> ChatResponse:
