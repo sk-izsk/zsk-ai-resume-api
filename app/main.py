@@ -14,6 +14,7 @@ from app.prompt import PROMPT_FINGERPRINT, SUGGESTED_QUESTIONS
 from app.rate_limit import Outcome, peek_usage, reserve_request, settle_request
 from app.redis_client import RedisClient
 from app.schemas import ChatRequest, ChatResponse, RateLimitState
+from app.stream_probe import router as stream_probe_router
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -49,6 +50,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="ZSK AI Resume API", lifespan=lifespan)
+app.include_router(stream_probe_router)
 
 app.add_middleware(
     CORSMiddleware,
