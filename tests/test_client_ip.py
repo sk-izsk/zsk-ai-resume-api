@@ -42,6 +42,12 @@ class ClientIpTest(unittest.TestCase):
         self.assertEqual(client_ip(signed, SECRET), "198.51.100.9")
         self.assertEqual(client_ip(forged, SECRET), "203.0.113.7")
 
+    def test_unsigned_netlify_header_cannot_override_direct_visitor_ip(self):
+        forged = request(x_nf_client_connection_ip="198.51.100.9", cf_connecting_ip="203.0.113.7")
+        self.assertEqual(client_ip(forged, None), "203.0.113.7")
+        other = request(cf_connecting_ip="203.0.113.8")
+        self.assertNotEqual(client_ip(forged, None), client_ip(other, None))
+
     def test_rejects_expired_or_foreign_tokens(self):
         self.assertFalse(is_signed_by_netlify(netlify_token(exp=time.time() - 1), SECRET))
         self.assertFalse(is_signed_by_netlify(netlify_token(iss="someone"), SECRET))

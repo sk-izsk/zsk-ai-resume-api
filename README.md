@@ -109,7 +109,8 @@ The API never trusts `X-Forwarded-For`, which any client can set. It uses Cloudf
    `netlify.toml` signs with it).
 3. In Render, set `NETLIFY_PROXY_SECRET` to the same value.
 
-Until `NETLIFY_PROXY_SECRET` is set, the Netlify header is accepted unverified and a warning is logged.
+Unsigned Netlify IP headers are ignored, including when `NETLIFY_PROXY_SECRET` is unset.
+Direct Render traffic uses `CF-Connecting-IP`; configure the signing secret if you still use the proxy.
 
 `GET /health` is cheap and doesn't touch Redis; `GET /health?deep=true` also checks Redis.
 
@@ -132,3 +133,31 @@ A pass requires all five events to arrive separately at roughly one-second inter
 Events arriving together suggest buffering; irregular timing needs a repeat. A 404
 means this probe is not deployed. This checks transport, not provider streaming or
 browser rendering. Pass custom endpoint URLs to check a local server or another host.
+
+## Streaming chat
+
+`POST /chat/stream` accepts the same JSON message as `/chat` and returns SSE data
+events with a `type` discriminator: `start`, `delta` (`text`), `complete` (the
+ChatResponse fields), or `error` (`code`, `remaining`, `reset_in_seconds`). An EOF
+without `complete` is incomplete output. Usage and final stream events include
+`rate_limit_enabled`; clients display Unlimited when it is false. Rate limiting before the stream starts
+returns HTTP 429 using the existing error shape.
+
+The frontend must call Render directly: deployed tests confirmed the Netlify proxy
+buffers SSE. Configure `ALLOWED_ORIGINS` for the frontend origin. Both streaming
+and usage requests should use the direct URL to share visitor identity.
+
+Google streams schema-constrained JSON; Groq streams JSON mode because its strict
+structured-output mode does not support streaming. Pydantic decodes partial answer
+strings and validates the complete reply. Sources and refusal flags are final only
+at completion. Provider fallback is allowed only before visible text starts. Only
+complete, validated replies enter the existing cache. Cached replies complete
+immediately.
+
+Completed answers/refusals and user cancellation after text consume an attempt.
+Failures and cancellation before text refund it. Disconnect cleanup closes the
+provider stream and shields quota settlement from response cancellation.
+
+Requirements are pinned to the latest stable direct releases checked on December 2,
+2026. Install with `pip install --upgrade --upgrade-strategy eager -r requirements.txt`
+to update transitive dependencies to the latest compatible versions too.

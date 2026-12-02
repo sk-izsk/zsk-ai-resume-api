@@ -50,10 +50,8 @@ def client_ip(request: Request, netlify_secret: str | None) -> str:
         if is_signed_by_netlify(headers.get("x-nf-sign"), netlify_secret):
             return netlify_ip
         if not netlify_secret:
-            # ponytail: until NETLIFY_PROXY_SECRET is set this header can be faked; set it to close that.
             if not _warned_unsigned:
-                logger.warning("NETLIFY_PROXY_SECRET is not set, so the Netlify client IP header is unverified")
+                logger.warning("NETLIFY_PROXY_SECRET is not set, so unsigned Netlify client IP headers are ignored")
                 _warned_unsigned = True
-            return netlify_ip
 
     return headers.get("cf-connecting-ip") or (request.client.host if request.client else "unknown")

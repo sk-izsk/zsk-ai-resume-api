@@ -1,0 +1,179 @@
+import asyncio
+import json
+import unittest
+from contextlib import aclosing
+from unittest.mock import AsyncMock, patch
+
+from test_chat_limit import main, FakeRedis, make_settings
+from fastapi.testclient import TestClient
+from app.prompt import AiReply
+from app.schemas import ChatRequest, ChatResponse
+from app.stream_llm import stream_answer
+from app.llm import LLMUnavailableError
+
+
+def parse_events(text):
+    return [json.loads(part.removeprefix('data: ')) for part in text.strip().split('\n\n')]
+
+
+class ProviderStreamTest(unittest.IsolatedAsyncioTestCase):
+    async def collect(self, fragments):
+        async def chunks(*args):
+            for fragment in fragments:
+                yield fragment
+        with patch('app.stream_llm.provider_chunks', chunks):
+            return [event async for event in stream_answer(make_settings(), {}, 'React?')]
+
+    async def test_every_character_boundary_and_escaped_unicode(self):
+        text = 'React "skills"\nCafé 😀 and a backslash \\.'
+        raw = json.dumps({'answer': text, 'sources': ['skills'], 'blocked': False})
+        for boundary in range(1, len(raw)):
+            events = await self.collect([raw[:boundary], raw[boundary:]])
+            self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'delta'), text)
+            self.assertEqual(events[-1]['reply'].answer, text)
+        events = await self.collect(list(raw))
+        self.assertEqual(''.join(e['text'] for e in events if e['type'] == 'delta'), text)
+
+    async def test_fallback_before_text(self):
+        calls = []
+        async def chunks(provider, *args):
+            calls.append(provider)
+            if len(calls) == 1:
+                raise RuntimeError('provider down')
+            yield '{"answer":"React","sources":[],"blocked":false}'
+        with patch('app.stream_llm.provider_chunks', chunks):
+            events = [e async for e in stream_answer(make_settings(), {}, 'React?')]
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(events[-1]['provider'], calls[-1])
+
+    async def test_failure_after_visible_text_does_not_fallback(self):
+        calls = []
+        async def chunks(provider, *args):
+            calls.append(provider)
+            yield '{"answer":"partial'
+            raise RuntimeError('lost connection')
+        with patch('app.stream_llm.provider_chunks', chunks):
+            with self.assertRaises(LLMUnavailableError):
+                _ = [e async for e in stream_answer(make_settings(), {}, 'React?')]
+        self.assertEqual(len(calls), 1)
+
+    async def test_invalid_final_metadata_and_missing_json_are_rejected(self):
+        for raw in ['{"answer":"React","sources":42,"blocked":false}', '{"answer":"React', '{}']:
+            with self.assertRaises(LLMUnavailableError):
+                await self.collect([raw])
+
+    async def test_cancelling_closes_provider(self):
+        closed = []
+        async def chunks(*args):
+            try:
+                yield '{"answer":"partial'
+                await asyncio.sleep(60)
+            finally:
+                closed.append(True)
+        with patch('app.stream_llm.provider_chunks', chunks):
+            async with aclosing(stream_answer(make_settings(), {}, 'React?')) as stream:
+                self.assertEqual((await anext(stream))['type'], 'delta')
+        self.assertEqual(closed, [True])
+
+
+class ChatStreamTest(unittest.TestCase):
+    def setUp(self):
+        for item in [patch.object(main, 'redis', FakeRedis()),
+                     patch.object(main, 'settings', make_settings(CACHE_VERSION='stream-tests')),
+                     patch.object(main, 'get_profile', AsyncMock(return_value=({}, 'profile'))),
+                     patch.object(main, 'get_cached_answer', AsyncMock(return_value=None)),
+                     patch.object(main, 'set_cached_answer', AsyncMock())]:
+            item.start()
+            self.addCleanup(item.stop)
+        self.client = TestClient(main.app)
+
+    def ask(self, fail=False, before_text=False):
+        async def stream(*args):
+            if before_text:
+                raise LLMUnavailableError('down')
+            yield {'type': 'delta', 'text': 'React'}
+            if fail:
+                raise LLMUnavailableError('interrupted')
+            yield {'type': 'result', 'reply': AiReply(answer='React', sources=['skills'], blocked=False), 'provider': 'google'}
+        with patch.object(main, 'stream_answer', stream):
+            return self.client.post('/chat/stream', json={'message': 'React?'})
+
+    def test_completion_metadata_cache_and_usage(self):
+        response = self.ask()
+        events = parse_events(response.text)
+        self.assertEqual([e['type'] for e in events], ['start', 'delta', 'complete'])
+        self.assertEqual(events[-1]['sources'], ['skills'])
+        self.assertEqual(events[-1]['remaining'], 2)
+        self.assertEqual(events[-1]['provider'], 'google')
+        main.set_cached_answer.assert_awaited_once()
+        self.assertIn('no-transform', response.headers['cache-control'])
+
+    def test_interruption_keeps_partial_event_but_refunds_and_does_not_cache(self):
+        response = self.ask(fail=True)
+        events = parse_events(response.text)
+        self.assertEqual([e['type'] for e in events], ['start', 'delta', 'error'])
+        self.assertEqual(events[-1]['remaining'], 3)
+        main.set_cached_answer.assert_not_awaited()
+
+    def test_failure_before_text_refunds(self):
+        events = parse_events(self.ask(before_text=True).text)
+        self.assertEqual(events[-1]['type'], 'error')
+        self.assertEqual(events[-1]['remaining'], 3)
+
+    def test_cached_reply_skips_provider(self):
+        cached = ChatResponse(answer='Cached React', sources=[], remaining=0, reset_in_seconds=0)
+        main.get_cached_answer.return_value = cached
+        with patch.object(main, 'stream_answer') as provider:
+            events = parse_events(self.ask().text)
+        provider.assert_not_called()
+        self.assertEqual([e['type'] for e in events], ['start', 'complete'])
+        self.assertTrue(events[-1]['cached'])
+        self.assertEqual(events[-1]['remaining'], 2)
+
+    def test_unlimited_mode_is_reported_in_usage_and_completion(self):
+        main.settings.rate_limit_enabled = False
+        usage = self.client.get('/usage').json()
+        self.assertFalse(usage['rate_limit_enabled'])
+        self.assertTrue(usage['allowed'])
+        events = parse_events(self.ask().text)
+        self.assertFalse(events[-1]['rate_limit_enabled'])
+
+    def test_fourth_request_is_http_429(self):
+        for _ in range(3):
+            self.assertEqual(self.ask().status_code, 200)
+        self.assertEqual(self.ask().status_code, 429)
+
+    def test_stream_preflight_allows_production_origin(self):
+        response = self.client.options('/chat/stream', headers={
+            'Origin': main.settings.cors_origins[0],
+            'Access-Control-Request-Method': 'POST',
+            'Access-Control-Request-Headers': 'content-type',
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('access-control-allow-origin', response.headers)
+
+    def test_stop_before_text_refunds_but_stop_after_text_consumes_attempt(self):
+        async def check(after_text):
+            request = AsyncMock()
+            request.headers = {}
+            request.client = None
+            request.is_disconnected.return_value = False
+            closed = []
+            async def stream(*args):
+                try:
+                    yield {'type': 'delta', 'text': 'partial'}
+                    await asyncio.sleep(60)
+                finally:
+                    closed.append(True)
+            with patch.object(main, 'stream_answer', stream):
+                response = await main.chat_stream(ChatRequest(message='React?'), request)
+                await anext(response.body_iterator)
+                if after_text:
+                    await anext(response.body_iterator)
+                await response.body_iterator.aclose()
+            usage = await main.peek_usage(main.redis, main.settings, 'unknown')
+            self.assertEqual(usage.remaining, 2 if after_text else 3)
+            if after_text:
+                self.assertEqual(closed, [True])
+        asyncio.run(check(False))
+        asyncio.run(check(True))

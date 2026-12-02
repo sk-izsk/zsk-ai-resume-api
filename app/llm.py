@@ -43,15 +43,7 @@ async def ask_google(settings: Settings, profile: dict, message: str) -> dict:
     response = await _google_client(settings.google_api_key).aio.models.generate_content(
         model=settings.google_model,
         contents=build_user_prompt(profile, message),
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            response_mime_type="application/json",
-            response_schema=AiReply,
-            # Answering from a resume needs little reasoning; thinking tokens are billed but never shown.
-            thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
-            max_output_tokens=MAX_OUTPUT_TOKENS,
-            temperature=0.2,
-        ),
+        config=google_reply_config(),
     )
     return json.loads(response.text or "{}")
 
@@ -73,3 +65,15 @@ async def ask_llm(settings: Settings, profile: dict, message: str) -> tuple[dict
 
 
 __all__ = ["LLMUnavailableError", "ProviderName", "ask_google", "ask_llm", "provider_order"]
+
+
+def google_reply_config() -> types.GenerateContentConfig:
+    return types.GenerateContentConfig(
+        system_instruction=SYSTEM_PROMPT,
+        response_mime_type="application/json",
+        response_schema=AiReply,
+        # Answering from a resume needs little reasoning; thinking tokens are billed but never shown.
+        thinking_config=types.ThinkingConfig(thinking_level=types.ThinkingLevel.LOW),
+        max_output_tokens=MAX_OUTPUT_TOKENS,
+        temperature=0.2,
+    )
