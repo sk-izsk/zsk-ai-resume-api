@@ -115,3 +115,20 @@ Until `NETLIFY_PROXY_SECRET` is set, the Netlify header is accepted unverified a
 
 `GET /usage` returns the visitor's `remaining`, `reset_in_seconds` and `allowed` without using a request, so
 the site can show the right count when the chat opens.
+
+## Temporary streaming proxy probe
+
+`GET /health/stream` emits five timestamped SSE events one second apart. It does not
+call a model, access Redis, or consume chat quota. Remove the route and its module
+after verifying the production transport.
+
+After deploying the backend, compare Render directly with the existing Netlify proxy:
+
+```bash
+python3 scripts/check_stream_probe.py
+```
+
+A pass requires all five events to arrive separately at roughly one-second intervals.
+Events arriving together suggest buffering; irregular timing needs a repeat. A 404
+means this probe is not deployed. This checks transport, not provider streaming or
+browser rendering. Pass custom endpoint URLs to check a local server or another host.
