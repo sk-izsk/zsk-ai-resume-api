@@ -1,5 +1,10 @@
 import asyncio
 import logging
+import json
+from contextlib import aclosing
+
+import anyio
+from fastapi.responses import StreamingResponse
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Request, Response
@@ -15,6 +20,7 @@ from app.rate_limit import Outcome, peek_usage, reserve_request, settle_request
 from app.redis_client import RedisClient
 from app.schemas import ChatRequest, ChatResponse, RateLimitState
 from app.stream_probe import router as stream_probe_router
+from app.stream_llm import stream_answer
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -144,3 +150,71 @@ async def answer_question(message: str) -> ChatResponse:
     chat_response.blocked = chat_response.is_refusal
     await set_cached_answer(redis, message, chat_response, settings.cache_ttl_seconds, cache_version)
     return chat_response
+
+
+@app.post("/chat/stream")
+async def chat_stream(payload: ChatRequest, request: Request) -> StreamingResponse:
+    ip = client_ip(request, settings.netlify_proxy_secret)
+    limit = await reserve_request(redis, settings, ip)
+    if not limit.allowed:
+        raise HTTPException(status_code=429, detail={
+            "message": "Rate limit exceeded",
+            "remaining": limit.remaining,
+            "reset_in_seconds": limit.reset_in_seconds,
+        })
+
+    def event(kind, **data):
+        return f"data: {json.dumps({'type': kind, **data}, ensure_ascii=True)}\n\n"
+
+    async def events():
+        outcome: Outcome = "failed"
+        sent_text = False
+        reply = None
+        failed = False
+        settled = limit
+        try:
+            yield event("start")
+            profile, fingerprint = await get_profile(settings)
+            version = f"{settings.cache_version}:{fingerprint}:{PROMPT_FINGERPRINT}"
+            cached = await get_cached_answer(redis, payload.message, version)
+            if cached:
+                reply = cached.model_copy(update={"cached": True})
+            else:
+                async with aclosing(stream_answer(settings, profile, payload.message)) as chunks:
+                    async for chunk in chunks:
+                        if await request.is_disconnected():
+                            raise asyncio.CancelledError()
+                        if chunk["type"] == "delta":
+                            sent_text = True
+                            yield event("delta", text=chunk["text"])
+                        else:
+                            result = chunk["reply"]
+                            reply = ChatResponse(
+                                **result.model_dump(), provider=chunk["provider"],
+                                remaining=0, reset_in_seconds=0,
+                            )
+                if reply is None:
+                    raise ValueError("Missing final reply")
+                reply.blocked = reply.is_refusal
+                await set_cached_answer(redis, payload.message, reply, settings.cache_ttl_seconds, version)
+            outcome = "refusal" if reply.is_refusal else "answer"
+        except (asyncio.CancelledError, GeneratorExit):
+            # Stopping after receiving text consumes an attempt; upstream errors still refund it.
+            outcome = "answer" if sent_text else "failed"
+            raise
+        except Exception:
+            logger.exception("Chat stream failed")
+            failed = True
+        finally:
+            # Starlette cancels the response task on disconnect. Settlement must survive that scope.
+            with anyio.move_on_after(5, shield=True):
+                settled = await settle_request(redis, settings, ip, outcome)
+        usage = {"remaining": settled.remaining, "reset_in_seconds": settled.reset_in_seconds}
+        if failed:
+            yield event("error", code="stream_interrupted", **usage)
+        else:
+            yield event("complete", **reply.model_copy(update=usage).model_dump())
+
+    return StreamingResponse(events(), media_type="text/event-stream", headers={
+        "Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no",
+    })
