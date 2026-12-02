@@ -130,6 +130,14 @@ class ChatStreamTest(unittest.TestCase):
         self.assertTrue(events[-1]['cached'])
         self.assertEqual(events[-1]['remaining'], 2)
 
+    def test_unlimited_mode_is_reported_in_usage_and_completion(self):
+        main.settings.rate_limit_enabled = False
+        usage = self.client.get('/usage').json()
+        self.assertFalse(usage['rate_limit_enabled'])
+        self.assertTrue(usage['allowed'])
+        events = parse_events(self.ask().text)
+        self.assertFalse(events[-1]['rate_limit_enabled'])
+
     def test_fourth_request_is_http_429(self):
         for _ in range(3):
             self.assertEqual(self.ask().status_code, 200)

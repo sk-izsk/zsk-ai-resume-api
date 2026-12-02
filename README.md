@@ -139,7 +139,8 @@ browser rendering. Pass custom endpoint URLs to check a local server or another 
 `POST /chat/stream` accepts the same JSON message as `/chat` and returns SSE data
 events with a `type` discriminator: `start`, `delta` (`text`), `complete` (the
 ChatResponse fields), or `error` (`code`, `remaining`, `reset_in_seconds`). An EOF
-without `complete` is incomplete output. Rate limiting before the stream starts
+without `complete` is incomplete output. Usage and final stream events include
+`rate_limit_enabled`; clients display Unlimited when it is false. Rate limiting before the stream starts
 returns HTTP 429 using the existing error shape.
 
 The frontend must call Render directly: deployed tests confirmed the Netlify proxy

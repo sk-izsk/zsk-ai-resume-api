@@ -77,6 +77,7 @@ async def _release(redis: RedisClient, keys: list[str], read_key: str) -> tuple[
 def _state(settings: Settings, answers: int, ttl: int, allowed: bool = True) -> RateLimitState:
     return RateLimitState(
         allowed=allowed,
+        rate_limit_enabled=settings.rate_limit_enabled,
         remaining=max(settings.rate_limit_max_requests - answers, 0),
         reset_in_seconds=max(ttl, 0),
     )

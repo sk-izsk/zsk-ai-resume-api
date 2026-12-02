@@ -12,6 +12,7 @@ class ChatResponse(BaseModel):
     answer: str
     sources: list[str] = []
     blocked: bool = False
+    rate_limit_enabled: bool = True
     remaining: int
     reset_in_seconds: int
     cached: bool = False
@@ -25,5 +26,6 @@ class ChatResponse(BaseModel):
 
 class RateLimitState(BaseModel):
     allowed: bool
+    rate_limit_enabled: bool = True
     remaining: int
     reset_in_seconds: int

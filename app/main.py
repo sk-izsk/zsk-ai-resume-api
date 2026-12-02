@@ -114,6 +114,7 @@ async def chat(payload: ChatRequest, request: Request, response: Response) -> Ch
     return chat_response.model_copy(
         update={
             "blocked": outcome == "refusal",
+            "rate_limit_enabled": settings.rate_limit_enabled,
             "remaining": limit.remaining,
             "reset_in_seconds": limit.reset_in_seconds,
         }
@@ -209,7 +210,8 @@ async def chat_stream(payload: ChatRequest, request: Request) -> StreamingRespon
             # Starlette cancels the response task on disconnect. Settlement must survive that scope.
             with anyio.move_on_after(5, shield=True):
                 settled = await settle_request(redis, settings, ip, outcome)
-        usage = {"remaining": settled.remaining, "reset_in_seconds": settled.reset_in_seconds}
+        usage = {"remaining": settled.remaining, "reset_in_seconds": settled.reset_in_seconds,
+                 "rate_limit_enabled": settings.rate_limit_enabled}
         if failed:
             yield event("error", code="stream_interrupted", **usage)
         else:
