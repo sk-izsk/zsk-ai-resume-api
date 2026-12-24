@@ -26,6 +26,9 @@ class Settings(BaseSettings):
     profile_ttl_seconds: int = Field(900, alias="PROFILE_TTL_SECONDS")
     # Same value as the Netlify proxy rule's signing secret; lets the API trust Netlify's client IP header.
     netlify_proxy_secret: str | None = Field(None, alias="NETLIFY_PROXY_SECRET")
+    # The contact form. Without these two it answers with an error and the site shows the email address.
+    resend_api_key: str | None = Field(None, alias="RESEND_API_KEY")
+    contact_email: str | None = Field(None, alias="CONTACT_EMAIL")
     rate_limit_enabled: bool = Field(True, alias="RATE_LIMIT_ENABLED")
     cache_version: str = Field("professional-first-v2", alias="CACHE_VERSION")
 

@@ -85,6 +85,8 @@ RATE_LIMIT_MAX_REFUSALS=10
 CACHE_TTL_SECONDS=604800
 PROFILE_TTL_SECONDS=900
 NETLIFY_PROXY_SECRET=
+RESEND_API_KEY=
+CONTACT_EMAIL=
 RATE_LIMIT_ENABLED=true
 CACHE_VERSION=professional-first-v2
 ```
@@ -113,6 +115,23 @@ Direct Render traffic uses `CF-Connecting-IP`; configure the signing secret if y
 
 `GET /usage` returns the visitor's `remaining`, `reset_in_seconds` and `allowed` without using a request, so
 the site can show the right count when the chat opens.
+
+## Contact form
+
+`POST /contact` takes `name`, `email` and `message`, and emails them to `CONTACT_EMAIL` with the visitor as the
+reply address. It answers 204 when the email was accepted, 429 after five messages from one visitor in an hour,
+and 502 when sending failed. Messages are not stored or logged.
+
+Empty fields, temporary addresses (the `disposable-email-domains` list; update that package now and then) and
+domains that don't receive email get a 422. The domain is looked up at Cloudflare. When that fails, the message
+is sent anyway. All visitors together can send 40 messages a day.
+
+It uses [Resend](https://resend.com), whose free plan sends 100 emails a day:
+
+1. Create a free account **with the address that should receive the messages**. Without a domain of your own,
+   Resend only sends to that address.
+2. Create an API key that can only send emails.
+3. In Render, set `RESEND_API_KEY` to that key and `CONTACT_EMAIL` to the same address.
 
 ## Streaming chat
 
