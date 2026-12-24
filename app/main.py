@@ -11,12 +11,14 @@ from fastapi.responses import StreamingResponse
 from app.cache import get_cached_answer, set_cached_answer
 from app.client_ip import client_ip
 from app.config import get_settings
+from app.contact import send_contact_email
+from app.email_check import find_email_problem
 from app.llm import LLMUnavailableError, ask_llm, provider_order
 from app.profile import get_profile
 from app.prompt import PROMPT_FINGERPRINT, SUGGESTED_QUESTIONS
-from app.rate_limit import Outcome, peek_usage, reserve_request, settle_request
+from app.rate_limit import Outcome, peek_usage, reserve_request, settle_request, take_contact_slot, take_daily_contact_slot
 from app.redis_client import RedisClient
-from app.schemas import ChatRequest, ChatResponse, RateLimitState
+from app.schemas import ChatRequest, ChatResponse, ContactRequest, RateLimitState
 from app.stream_llm import stream_answer
 
 logger = logging.getLogger(__name__)
@@ -83,6 +85,25 @@ async def health(deep: bool = False) -> dict[str, str]:
 async def usage(request: Request) -> RateLimitState:
     """The visitor's remaining requests, read without using one, so the site remembers across reloads."""
     return await peek_usage(redis, settings, client_ip(request, settings.netlify_proxy_secret))
+
+
+@app.post("/contact", status_code=204)
+async def contact(payload: ContactRequest, request: Request) -> None:
+    if payload.website:
+        # A bot. It gets the normal answer, so it doesn't learn to leave the hidden field empty.
+        return
+    if not await take_contact_slot(redis, settings, client_ip(request, settings.netlify_proxy_secret)):
+        raise HTTPException(status_code=429, detail="Too many messages, please try again later.")
+    if problem := await find_email_problem(payload.email):
+        raise HTTPException(status_code=422, detail={"code": problem})
+    # Counted last, so messages that are never sent can't use up the day.
+    if not await take_daily_contact_slot(redis, settings):
+        raise HTTPException(status_code=429, detail="Too many messages, please try again later.")
+    try:
+        await send_contact_email(settings, payload)
+    except Exception as error:
+        logger.exception("Contact email failed")
+        raise HTTPException(status_code=502, detail="The message could not be sent.") from error
 
 
 async def answer_question(message: str) -> ChatResponse:

@@ -18,6 +18,11 @@ logger = logging.getLogger(__name__)
 
 Outcome = Literal["answer", "refusal", "failed"]
 
+# Enough to correct a mistake, too few to flood the inbox.
+MAX_CONTACT_MESSAGES = 5
+# For all visitors together, so an attack from many addresses can't bury the inbox either.
+MAX_DAILY_CONTACT_MESSAGES = 40
+
 # ponytail: per-process fallback used only while Redis is unreachable; it resets on restart
 # and isn't shared between instances, which is fine for one Render instance.
 _local: dict[str, tuple[int, float]] = {}
@@ -123,6 +128,21 @@ async def reserve_request(redis: RedisClient, settings: Settings, ip: str) -> Ra
         return _state(settings, answers - 1, refusal_ttl, allowed=False)
 
     return _state(settings, answers, answer_ttl)
+
+
+async def take_contact_slot(redis: RedisClient, settings: Settings, ip: str) -> bool:
+    """Counts one contact message for this IP, or says no when it has sent too many."""
+    if not settings.rate_limit_enabled:
+        return True
+    count, _ = await _incr(redis, f"rate-contact:{ip}", settings.rate_limit_window_seconds)
+    return count <= MAX_CONTACT_MESSAGES
+
+
+async def take_daily_contact_slot(redis: RedisClient, settings: Settings) -> bool:
+    if not settings.rate_limit_enabled:
+        return True
+    count, _ = await _incr(redis, "rate-contact-day", 86_400)
+    return count <= MAX_DAILY_CONTACT_MESSAGES
 
 
 async def settle_request(redis: RedisClient, settings: Settings, ip: str, outcome: Outcome) -> RateLimitState:
