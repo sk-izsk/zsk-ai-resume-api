@@ -53,6 +53,13 @@ class ClientIpTest(unittest.TestCase):
         self.assertFalse(is_signed_by_netlify(netlify_token(iss="someone"), SECRET))
         self.assertFalse(is_signed_by_netlify("not.a.token", SECRET))
 
+    def test_one_home_network_is_one_visitor(self):
+        first = client_ip(request(cf_connecting_ip="2001:db8:1:2::1"), None)
+
+        self.assertEqual(first, client_ip(request(cf_connecting_ip="2001:db8:1:2:ffff::9"), None))
+        self.assertNotEqual(first, client_ip(request(cf_connecting_ip="2001:db8:1:3::1"), None))
+        self.assertEqual(client_ip(request(cf_connecting_ip="::ffff:203.0.113.7"), None), "203.0.113.7")
+
     def test_falls_back_to_the_socket_address_locally(self):
         self.assertEqual(client_ip(request(), None), "10.0.0.1")
 

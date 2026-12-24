@@ -19,7 +19,7 @@ class Settings(BaseSettings):
     allowed_origins: str = Field("http://localhost:2222", alias="ALLOWED_ORIGINS")
     rate_limit_max_requests: int = Field(3, alias="RATE_LIMIT_MAX_REQUESTS")
     rate_limit_window_seconds: int = Field(3600, alias="RATE_LIMIT_WINDOW_SECONDS")
-    # Off-topic questions don't use up answers, but still cost tokens, so they get their own higher cap.
+    # Stopped and failed requests don't use up answers, but may still cost tokens, so they get their own higher cap.
     rate_limit_max_refusals: int = Field(10, alias="RATE_LIMIT_MAX_REFUSALS")
     cache_ttl_seconds: int = Field(604800, alias="CACHE_TTL_SECONDS")
     # How long the downloaded profile is reused before it is fetched again.

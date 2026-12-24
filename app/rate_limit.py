@@ -1,8 +1,9 @@
-"""Per-IP limits: a few replies per window (answers and off-topic refusals both count).
+"""Per-IP limits: a few replies per window, and a higher cap on requests that ended without one.
 
 Every request reserves one slot in both counters before the AI is called, using atomic INCR, so a
 burst of parallel requests can never get past a limit. Once the reply is known, the slot it didn't
-use is handed back with DECR: an answer or a refusal keeps its answer slot, and a failure keeps neither.
+use is handed back with DECR: an answer or a refusal keeps its answer slot. A stopped or failed request
+keeps the other one, because it may have cost tokens and someone could stop every request on purpose.
 """
 
 import logging
@@ -78,7 +79,7 @@ def _state(settings: Settings, answers: int, ttl: int, allowed: bool = True) -> 
     return RateLimitState(
         allowed=allowed,
         rate_limit_enabled=settings.rate_limit_enabled,
-        remaining=max(settings.rate_limit_max_requests - answers, 0),
+        remaining=max(settings.rate_limit_max_requests - answers, 0) if allowed else 0,
         reset_in_seconds=max(ttl, 0),
     )
 
@@ -89,18 +90,19 @@ async def peek_usage(redis: RedisClient, settings: Settings, ip: str) -> RateLim
         return _state(settings, 0, 0)
 
     try:
-        answers, answer_ttl, refusals = await redis.pipeline(
-            ["GET", _answer_key(ip)], ["TTL", _answer_key(ip)], ["GET", _refusal_key(ip)]
+        answers, answer_ttl, refusals, refusal_ttl = await redis.pipeline(
+            ["GET", _answer_key(ip)], ["TTL", _answer_key(ip)], ["GET", _refusal_key(ip)], ["TTL", _refusal_key(ip)]
         )
         answers, refusals = int(answers or 0), int(refusals or 0)
         answer_ttl = int(answer_ttl) if answers else 0
     except Exception as error:
         logger.warning("Redis rate limit failed, using in-memory limit: %s", error)
         answers, answer_ttl = _local_read(_answer_key(ip))
-        refusals = _local_read(_refusal_key(ip))[0]
+        refusals, refusal_ttl = _local_read(_refusal_key(ip))
 
-    allowed = answers < settings.rate_limit_max_requests and refusals < settings.rate_limit_max_refusals
-    return _state(settings, answers, answer_ttl, allowed=allowed)
+    if refusals >= settings.rate_limit_max_refusals:
+        return _state(settings, answers, int(refusal_ttl), allowed=False)
+    return _state(settings, answers, answer_ttl, allowed=answers < settings.rate_limit_max_requests)
 
 
 async def reserve_request(redis: RedisClient, settings: Settings, ip: str) -> RateLimitState:
@@ -130,10 +132,9 @@ async def settle_request(redis: RedisClient, settings: Settings, ip: str, outcom
 
     unused = {
         "answer": [_refusal_key(ip)],
-        # ponytail: a refusal is a real LLM reply, so it uses an attempt like an answer; the refusal cap
-        # is now unreachable below the answer limit, remove it if you don't plan to raise the caps.
+        # A refusal is a real LLM reply, so it uses an attempt like an answer.
         "refusal": [_refusal_key(ip)],
-        "failed": [_answer_key(ip), _refusal_key(ip)],
+        "failed": [_answer_key(ip)],
     }[outcome]
     answers, ttl = await _release(redis, unused, _answer_key(ip))
     return _state(settings, answers, ttl)

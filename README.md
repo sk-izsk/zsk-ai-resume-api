@@ -11,12 +11,10 @@ pip install -r requirements.txt
 cp .env.example .env
 ```
 
-Fill `.env`, then run:
-
-For local development, use the Vite portfolio URL:
+Fill `.env`. For local development, use the Vite portfolio URL:
 
 ```env
-PORTFOLIO_PROFILE_URL=http://127.0.0.1:4890/resume-ai-profile.json
+PORTFOLIO_PROFILE_URL=http://127.0.0.1:2222/resume-ai-profile.json
 PORTFOLIO_PROFILE_PATH=/Volumes/Mac Mini 1tb Ext/Projects/React/zsk-portfolio/public/resume-ai-profile.json
 RATE_LIMIT_ENABLED=false
 ```
@@ -27,6 +25,8 @@ For Render production, use the Netlify URL:
 PORTFOLIO_PROFILE_URL=https://izsk.netlify.app/resume-ai-profile.json
 PORTFOLIO_PROFILE_PATH=
 ```
+
+Then run:
 
 ```bash
 uvicorn app.main:app --reload --port 8000
@@ -66,12 +66,6 @@ Start command:
 uvicorn app.main:app --host 0.0.0.0 --port $PORT
 ```
 
-or 
-
-```bash
-python -m uvicorn app.main:app --reload --port 8000 
-```
-
 Set these environment variables in Render:
 
 ```env
@@ -98,7 +92,10 @@ CACHE_VERSION=professional-first-v2
 ## Rate limiting and the visitor's IP
 
 Each IP gets `RATE_LIMIT_MAX_REQUESTS` replies per `RATE_LIMIT_WINDOW_SECONDS`. Off-topic refusals count as
-replies; only failed requests (503 and other errors) don't.
+replies. Requests that failed or were stopped before any text don't, but `RATE_LIMIT_MAX_REFUSALS` caps those,
+so nobody can use up tokens for free. All IPv6 addresses of one home network (a /64) count as one visitor.
+
+A request can be 128 KB at most. Larger ones get a 413 before anything else runs.
 
 The API never trusts `X-Forwarded-For`, which any client can set. It uses Cloudflare's `CF-Connecting-IP`
 (Render sits behind Cloudflare), or, for requests through the site's Netlify proxy, Netlify's
@@ -116,23 +113,6 @@ Direct Render traffic uses `CF-Connecting-IP`; configure the signing secret if y
 
 `GET /usage` returns the visitor's `remaining`, `reset_in_seconds` and `allowed` without using a request, so
 the site can show the right count when the chat opens.
-
-## Temporary streaming proxy probe
-
-`GET /health/stream` emits five timestamped SSE events one second apart. It does not
-call a model, access Redis, or consume chat quota. Remove the route and its module
-after verifying the production transport.
-
-After deploying the backend, compare Render directly with the existing Netlify proxy:
-
-```bash
-python3 scripts/check_stream_probe.py
-```
-
-A pass requires all five events to arrive separately at roughly one-second intervals.
-Events arriving together suggest buffering; irregular timing needs a repeat. A 404
-means this probe is not deployed. This checks transport, not provider streaming or
-browser rendering. Pass custom endpoint URLs to check a local server or another host.
 
 ## Streaming chat
 
@@ -155,9 +135,9 @@ complete, validated replies enter the existing cache. Cached replies complete
 immediately.
 
 Completed answers/refusals and user cancellation after text consume an attempt.
-Failures and cancellation before text refund it. Disconnect cleanup closes the
+Failures and cancellation before text refund it, but count towards `RATE_LIMIT_MAX_REFUSALS`. Disconnect cleanup closes the
 provider stream and shields quota settlement from response cancellation.
 
-Requirements are pinned to the latest stable direct releases checked on December 2,
+Requirements are pinned to the latest stable direct releases checked on December 24,
 2026. Install with `pip install --upgrade --upgrade-strategy eager -r requirements.txt`
 to update transitive dependencies to the latest compatible versions too.

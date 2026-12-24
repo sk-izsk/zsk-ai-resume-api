@@ -31,7 +31,8 @@ def _google_client(api_key: str) -> genai.Client:
         api_key=api_key,
         http_options=types.HttpOptions(
             timeout=PROVIDER_TIMEOUT_SECONDS * 1000,
-            retry_options=types.HttpRetryOptions(attempts=1),
+            # Gemini is often busy for a moment and says so right away, so it gets one more try before Groq.
+            retry_options=types.HttpRetryOptions(attempts=2, initial_delay=0.5, jitter=0, http_status_codes=[503]),
         ),
     )
 
