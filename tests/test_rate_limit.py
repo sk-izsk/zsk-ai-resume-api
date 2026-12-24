@@ -3,7 +3,7 @@ import unittest
 
 from app import rate_limit
 from app.config import Settings
-from app.rate_limit import reserve_request, settle_request
+from app.rate_limit import peek_usage, reserve_request, settle_request
 
 
 def make_settings(**overrides):
@@ -93,7 +93,21 @@ class RateLimitTest(unittest.IsolatedAsyncioTestCase):
         state = await ask(redis, settings, "answer")
 
         self.assertEqual(state.remaining, 1)
-        self.assertEqual(redis.values, {"rate:127.0.0.1": 2})
+        self.assertEqual(redis.values, {"rate:127.0.0.1": 2, "rate-refusal:127.0.0.1": 1})
+
+    async def test_stopping_or_breaking_every_request_is_not_unlimited(self):
+        for redis in (FakeRedis(), DownRedis()):
+            settings = make_settings()
+
+            for _ in range(10):
+                self.assertTrue((await ask(redis, settings, "failed")).allowed)
+            blocked = await reserve_request(redis, settings, "127.0.0.1")
+            usage = await peek_usage(redis, settings, "127.0.0.1")
+
+            for state in (blocked, usage):
+                self.assertFalse(state.allowed)
+                self.assertEqual(state.remaining, 0)
+                self.assertGreater(state.reset_in_seconds, 0)
 
     async def test_a_parallel_burst_cannot_pass_the_limit(self):
         settings, redis = make_settings(), FakeRedis()

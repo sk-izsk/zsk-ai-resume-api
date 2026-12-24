@@ -1,14 +1,12 @@
 import asyncio
-import logging
 import json
-from contextlib import aclosing
+import logging
+from contextlib import aclosing, asynccontextmanager
 
 import anyio
-from fastapi.responses import StreamingResponse
-from contextlib import asynccontextmanager
-
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 
 from app.cache import get_cached_answer, set_cached_answer
 from app.client_ip import client_ip
@@ -19,7 +17,6 @@ from app.prompt import PROMPT_FINGERPRINT, SUGGESTED_QUESTIONS
 from app.rate_limit import Outcome, peek_usage, reserve_request, settle_request
 from app.redis_client import RedisClient
 from app.schemas import ChatRequest, ChatResponse, RateLimitState
-from app.stream_probe import router as stream_probe_router
 from app.stream_llm import stream_answer
 
 logger = logging.getLogger(__name__)
@@ -55,8 +52,8 @@ async def lifespan(app: FastAPI):
     await redis.aclose()
 
 
-app = FastAPI(title="ZSK AI Resume API", lifespan=lifespan)
-app.include_router(stream_probe_router)
+# The longest question allowed is about 120 KB as JSON. Without a limit, a few huge requests could use up the memory.
+app = FastAPI(title="ZSK AI Resume API", lifespan=lifespan, max_body_size=128 * 1024)
 
 app.add_middleware(
     CORSMiddleware,

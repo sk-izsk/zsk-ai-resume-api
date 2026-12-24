@@ -10,6 +10,7 @@ from X-Nf-Client-Connection-Ip instead, which is only believed when Netlify sign
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import logging
 import time
@@ -41,6 +42,17 @@ def is_signed_by_netlify(token: str | None, secret: str | None) -> bool:
         return False
 
 
+def _visitor(address: str) -> str:
+    """One home connection owns a whole /64 of IPv6 addresses, so all of those count as one visitor."""
+    try:
+        ip = ipaddress.ip_address(address)
+    except ValueError:
+        return address
+    if ip.version == 4:
+        return str(ip)
+    return str(ip.ipv4_mapped or ipaddress.ip_network((ip, 64), strict=False))
+
+
 def client_ip(request: Request, netlify_secret: str | None) -> str:
     global _warned_unsigned
     headers = request.headers
@@ -48,10 +60,10 @@ def client_ip(request: Request, netlify_secret: str | None) -> str:
 
     if netlify_ip:
         if is_signed_by_netlify(headers.get("x-nf-sign"), netlify_secret):
-            return netlify_ip
+            return _visitor(netlify_ip)
         if not netlify_secret:
             if not _warned_unsigned:
                 logger.warning("NETLIFY_PROXY_SECRET is not set, so unsigned Netlify client IP headers are ignored")
                 _warned_unsigned = True
 
-    return headers.get("cf-connecting-ip") or (request.client.host if request.client else "unknown")
+    return _visitor(headers.get("cf-connecting-ip") or (request.client.host if request.client else "unknown"))

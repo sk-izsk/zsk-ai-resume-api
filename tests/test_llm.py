@@ -1,8 +1,10 @@
 import unittest
 from unittest.mock import AsyncMock, patch
 
+import httpx
+
 from app.config import Settings
-from app.llm import LLMUnavailableError, ask_llm, provider_order
+from app.llm import LLMUnavailableError, _google_client, ask_llm, provider_order
 
 
 def make_settings(primary="groq") -> Settings:
@@ -32,6 +34,21 @@ class LLMProviderTest(unittest.IsolatedAsyncioTestCase):
         with patch("app.llm._ask_provider", new=AsyncMock(side_effect=RuntimeError("down"))):
             with self.assertRaises(LLMUnavailableError):
                 await ask_llm(make_settings("google"), {}, "hello")
+
+    async def test_busy_gemini_gets_one_more_try(self):
+        answers = iter([503, 200])
+
+        def respond(request):
+            return httpx.Response(next(answers), json={"candidates": []})
+
+        client = _google_client("retry-test")
+        transport = httpx.AsyncClient(transport=httpx.MockTransport(respond))
+        with patch.object(client._api_client, "_async_httpx_client", transport), patch.object(
+            client._api_client, "_use_aiohttp", return_value=False
+        ), patch("asyncio.sleep", new=AsyncMock()):
+            await client.aio.models.generate_content(model="gemini", contents="hello")
+
+        self.assertIsNone(next(answers, None))
 
 
 if __name__ == "__main__":

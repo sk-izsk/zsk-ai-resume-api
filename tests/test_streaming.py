@@ -146,6 +146,16 @@ class ChatStreamTest(unittest.TestCase):
         events = parse_events(self.ask().text)
         self.assertFalse(events[-1]['rate_limit_enabled'])
 
+    def test_huge_request_is_rejected_but_a_long_question_is_not(self):
+        with patch.object(main, 'reserve_request', AsyncMock(side_effect=main.reserve_request)) as reserve:
+            huge = self.client.post('/chat/stream', json={'message': 'a' * 1_000_000})
+            reserve.assert_not_awaited()
+        self.assertEqual(huge.status_code, 413)
+        with patch.object(main, 'stream_answer') as provider:
+            provider.side_effect = LLMUnavailableError('down')
+            # Every emoji is 12 bytes in JSON, the most a character can take.
+            self.assertEqual(self.client.post('/chat/stream', json={'message': '😀' * 10_000}).status_code, 200)
+
     def test_fourth_request_is_http_429(self):
         for _ in range(3):
             self.assertEqual(self.ask().status_code, 200)
