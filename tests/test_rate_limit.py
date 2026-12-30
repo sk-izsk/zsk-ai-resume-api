@@ -3,7 +3,8 @@ import unittest
 
 from app import rate_limit
 from app.config import Settings
-from app.rate_limit import peek_usage, reserve_request, settle_request
+from app.rate_limit import (peek_usage, reserve_request, settle_request, take_daily_chat_slot,
+                            take_daily_contact_slot)
 
 
 def make_settings(**overrides):
@@ -143,6 +144,29 @@ class RateLimitTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(third.allowed)
         self.assertGreater(third.reset_in_seconds, 0)
+
+    async def test_shared_daily_chat_budget_is_atomic_across_visitors(self):
+        settings = make_settings(MAX_DAILY_UNCACHED_CHATS=2)
+        redis = FakeRedis()
+
+        allowed = await asyncio.gather(*[take_daily_chat_slot(redis, settings) for _ in range(5)])
+
+        self.assertEqual(sum(allowed), 2)
+        self.assertEqual(redis.ttls["rate-chat-day"], 86_400)
+
+    async def test_shared_limits_fail_closed_when_redis_is_down(self):
+        settings = make_settings()
+        redis = DownRedis()
+
+        self.assertFalse(await take_daily_chat_slot(redis, settings))
+        self.assertFalse(await take_daily_contact_slot(redis, settings))
+
+    async def test_shared_limits_can_be_disabled_for_local_development(self):
+        settings = make_settings(RATE_LIMIT_ENABLED=False)
+        redis = DownRedis()
+
+        self.assertTrue(await take_daily_chat_slot(redis, settings))
+        self.assertTrue(await take_daily_contact_slot(redis, settings))
 
 
 if __name__ == "__main__":

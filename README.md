@@ -82,6 +82,7 @@ ALLOWED_ORIGINS=https://izsk.netlify.app
 RATE_LIMIT_MAX_REQUESTS=3
 RATE_LIMIT_WINDOW_SECONDS=3600
 RATE_LIMIT_MAX_REFUSALS=10
+MAX_DAILY_UNCACHED_CHATS=100
 CACHE_TTL_SECONDS=604800
 PROFILE_TTL_SECONDS=900
 NETLIFY_PROXY_SECRET=
@@ -96,6 +97,10 @@ CACHE_VERSION=professional-first-v2
 Each IP gets `RATE_LIMIT_MAX_REQUESTS` replies per `RATE_LIMIT_WINDOW_SECONDS`. Off-topic refusals count as
 replies. Requests that failed or were stopped before any text don't, but `RATE_LIMIT_MAX_REFUSALS` caps those,
 so nobody can use up tokens for free. All IPv6 addresses of one home network (a /64) count as one visitor.
+
+Across all visitors, at most `MAX_DAILY_UNCACHED_CHATS` uncached chat requests can reach an LLM in a rolling
+24-hour window. Cached replies do not use this budget. If Redis is unavailable, uncached chat and contact
+messages stop before calling paid providers; the API does not fall back to a per-process daily budget.
 
 A request can be 128 KB at most. Larger ones get a 413 before anything else runs.
 
@@ -141,22 +146,24 @@ ChatResponse fields), or `error` (`code`, `remaining`, `reset_in_seconds`). An E
 without `complete` is incomplete output. Usage and final stream events include
 `rate_limit_enabled`; clients display Unlimited when it is false. Rate limiting before the stream starts
 returns HTTP 429 using the existing error shape.
+When the shared daily chat budget is exhausted or unavailable, the stream ends with an `error` event whose
+code is `daily_limit_reached`.
 
 The frontend must call Render directly: deployed tests confirmed the Netlify proxy
 buffers SSE. Configure `ALLOWED_ORIGINS` for the frontend origin. Both streaming
 and usage requests should use the direct URL to share visitor identity.
 
 Google streams schema-constrained JSON; Groq streams JSON mode because its strict
-structured-output mode does not support streaming. Pydantic decodes partial answer
-strings and validates the complete reply. Sources and refusal flags are final only
-at completion. Provider fallback is allowed only before visible text starts. Only
-complete, validated replies enter the existing cache. Cached replies complete
-immediately.
+structured-output mode does not support streaming. The API buffers provider text until
+Pydantic validates the complete reply, then sends one `delta` followed by `complete`.
+Blocked replies use the fixed refusal text and no sources. Provider fallback is allowed
+only before the provider has generated answer text. Only complete, validated replies enter
+the cache. Cached replies complete immediately. The frontend animates the validated answer.
 
 Completed answers/refusals and user cancellation after text consume an attempt.
 Failures and cancellation before text refund it, but count towards `RATE_LIMIT_MAX_REFUSALS`. Disconnect cleanup closes the
 provider stream and shields quota settlement from response cancellation.
 
-Requirements are pinned to the latest stable direct releases checked on December 24,
+Requirements are pinned to the latest stable direct releases checked on December 30,
 2026. Install with `pip install --upgrade --upgrade-strategy eager -r requirements.txt`
 to update transitive dependencies to the latest compatible versions too.
