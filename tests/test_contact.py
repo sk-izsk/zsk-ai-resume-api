@@ -6,7 +6,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from app import contact, main
-from test_rate_limit import FakeRedis, make_settings
+from test_rate_limit import DownRedis, FakeRedis, make_settings
 
 MESSAGE = {"name": "Ada", "email": "ada@example.com", "message": "Hello <b>you</b>\nBye", "website": ""}
 
@@ -96,6 +96,11 @@ class ContactTest(unittest.TestCase):
     def test_stops_after_five_messages(self):
         self.assertEqual([self.send().status_code for _ in range(6)], [204] * 5 + [429])
         self.assertEqual(len(self.sent), 5)
+
+    def test_redis_outage_does_not_send_contact_email(self):
+        with patch.object(main, "redis", DownRedis()):
+            self.assertEqual(self.send().status_code, 429)
+        self.assertEqual(self.sent, [])
 
     def test_says_so_when_the_email_was_not_accepted(self):
         self.status = 403

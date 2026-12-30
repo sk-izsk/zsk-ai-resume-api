@@ -21,6 +21,8 @@ class Settings(BaseSettings):
     rate_limit_window_seconds: int = Field(3600, alias="RATE_LIMIT_WINDOW_SECONDS")
     # Stopped and failed requests don't use up answers, but may still cost tokens, so they get their own higher cap.
     rate_limit_max_refusals: int = Field(10, alias="RATE_LIMIT_MAX_REFUSALS")
+    # Shared safety net for uncached chat requests, across all visitor IPs.
+    max_daily_uncached_chats: int = Field(100, ge=1, alias="MAX_DAILY_UNCACHED_CHATS")
     cache_ttl_seconds: int = Field(604800, alias="CACHE_TTL_SECONDS")
     # How long the downloaded profile is reused before it is fetched again.
     profile_ttl_seconds: int = Field(900, alias="PROFILE_TTL_SECONDS")

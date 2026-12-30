@@ -15,8 +15,9 @@ from app.contact import send_contact_email
 from app.email_check import find_email_problem
 from app.llm import LLMUnavailableError, ask_llm, provider_order
 from app.profile import get_profile
-from app.prompt import PROMPT_FINGERPRINT, SUGGESTED_QUESTIONS
-from app.rate_limit import Outcome, peek_usage, reserve_request, settle_request, take_contact_slot, take_daily_contact_slot
+from app.prompt import PROMPT_FINGERPRINT, REFUSAL_ANSWER, SUGGESTED_QUESTIONS
+from app.rate_limit import (Outcome, peek_usage, reserve_request, settle_request, take_contact_slot,
+                            take_daily_chat_slot, take_daily_contact_slot)
 from app.redis_client import RedisClient
 from app.schemas import ChatRequest, ChatResponse, ContactRequest, RateLimitState
 from app.stream_llm import stream_answer
@@ -28,6 +29,17 @@ redis = RedisClient(settings)
 
 # Spaces the warm-up out so it doesn't spend Groq's per-minute token budget in one burst.
 WARM_PAUSE_SECONDS = 5
+
+
+class DailyChatLimitReached(Exception):
+    pass
+
+
+def safe_reply(reply: ChatResponse) -> ChatResponse:
+    """Never expose text from a model reply that it marked as blocked."""
+    if reply.is_refusal:
+        return reply.model_copy(update={"answer": REFUSAL_ANSWER, "sources": [], "blocked": True})
+    return reply
 
 
 async def warm_cache() -> None:
@@ -113,7 +125,9 @@ async def answer_question(message: str) -> ChatResponse:
 
     cached = await get_cached_answer(redis, message, cache_version)
     if cached:
-        return cached.model_copy(update={"cached": True})
+        return safe_reply(cached.model_copy(update={"cached": True}))
+    if not await take_daily_chat_slot(redis, settings):
+        raise LLMUnavailableError("Shared daily chat limit reached or unavailable")
 
     try:
         ai_result, provider = await ask_llm(settings, profile, message)
@@ -133,7 +147,7 @@ async def answer_question(message: str) -> ChatResponse:
         remaining=0,
         reset_in_seconds=0,
     )
-    chat_response.blocked = chat_response.is_refusal
+    chat_response = safe_reply(chat_response)
     await set_cached_answer(redis, message, chat_response, settings.cache_ttl_seconds, cache_version)
     return chat_response
 
@@ -155,8 +169,10 @@ async def chat_stream(payload: ChatRequest, request: Request) -> StreamingRespon
     async def events():
         outcome: Outcome = "failed"
         sent_text = False
+        draft = ""
         reply = None
         failed = False
+        failure_code = "stream_interrupted"
         settled = limit
         try:
             yield event("start")
@@ -164,15 +180,18 @@ async def chat_stream(payload: ChatRequest, request: Request) -> StreamingRespon
             version = f"{settings.cache_version}:{fingerprint}:{PROMPT_FINGERPRINT}"
             cached = await get_cached_answer(redis, payload.message, version)
             if cached:
-                reply = cached.model_copy(update={"cached": True})
+                reply = safe_reply(cached.model_copy(update={"cached": True}))
             else:
+                if not await take_daily_chat_slot(redis, settings):
+                    raise DailyChatLimitReached()
                 async with aclosing(stream_answer(settings, profile, payload.message)) as chunks:
                     async for chunk in chunks:
                         if await request.is_disconnected():
                             raise asyncio.CancelledError()
                         if chunk["type"] == "delta":
-                            sent_text = True
-                            yield event("delta", text=chunk["text"])
+                            draft += chunk["text"]
+                            if len(draft) > 65536:
+                                raise ValueError("Provider answer exceeded size limit")
                         else:
                             result = chunk["reply"]
                             reply = ChatResponse(
@@ -181,13 +200,20 @@ async def chat_stream(payload: ChatRequest, request: Request) -> StreamingRespon
                             )
                 if reply is None:
                     raise ValueError("Missing final reply")
-                reply.blocked = reply.is_refusal
+                if draft != reply.answer:
+                    raise ValueError("Provider answer did not match validated reply")
+                reply = safe_reply(reply)
                 await set_cached_answer(redis, payload.message, reply, settings.cache_ttl_seconds, version)
+                sent_text = True
+                yield event("delta", text=reply.answer)
             outcome = "refusal" if reply.is_refusal else "answer"
         except (asyncio.CancelledError, GeneratorExit):
             # Stopping after receiving text consumes an attempt; upstream errors still refund it.
             outcome = "answer" if sent_text else "failed"
             raise
+        except DailyChatLimitReached:
+            failed = True
+            failure_code = "daily_limit_reached"
         except Exception:
             logger.exception("Chat stream failed")
             failed = True
@@ -198,7 +224,7 @@ async def chat_stream(payload: ChatRequest, request: Request) -> StreamingRespon
         usage = {"remaining": settled.remaining, "reset_in_seconds": settled.reset_in_seconds,
                  "rate_limit_enabled": settings.rate_limit_enabled}
         if failed:
-            yield event("error", code="stream_interrupted", **usage)
+            yield event("error", code=failure_code, **usage)
         else:
             yield event("complete", **reply.model_copy(update=usage).model_dump())
 

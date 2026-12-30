@@ -13,7 +13,7 @@ os.environ.setdefault("PORTFOLIO_PROFILE_URL", "https://example.com/profile.json
 from app import main
 from test_rate_limit import FakeRedis, make_settings
 from fastapi.testclient import TestClient
-from app.prompt import AiReply
+from app.prompt import AiReply, REFUSAL_ANSWER
 from app.schemas import ChatRequest, ChatResponse
 from app.stream_llm import stream_answer
 from app.llm import LLMUnavailableError
@@ -116,10 +116,10 @@ class ChatStreamTest(unittest.TestCase):
         main.set_cached_answer.assert_awaited_once()
         self.assertIn('no-transform', response.headers['cache-control'])
 
-    def test_interruption_keeps_partial_event_but_refunds_and_does_not_cache(self):
+    def test_interruption_does_not_expose_unvalidated_text_and_refunds(self):
         response = self.ask(fail=True)
         events = parse_events(response.text)
-        self.assertEqual([e['type'] for e in events], ['start', 'delta', 'error'])
+        self.assertEqual([e['type'] for e in events], ['start', 'error'])
         self.assertEqual(events[-1]['remaining'], 3)
         main.set_cached_answer.assert_not_awaited()
 
@@ -131,12 +131,24 @@ class ChatStreamTest(unittest.TestCase):
     def test_cached_reply_skips_provider(self):
         cached = ChatResponse(answer='Cached React', sources=[], remaining=0, reset_in_seconds=0)
         main.get_cached_answer.return_value = cached
-        with patch.object(main, 'stream_answer') as provider:
+        with patch.object(main, 'stream_answer') as provider, patch.object(main, 'take_daily_chat_slot', new_callable=AsyncMock) as daily:
             events = parse_events(self.ask().text)
         provider.assert_not_called()
+        daily.assert_not_awaited()
         self.assertEqual([e['type'] for e in events], ['start', 'complete'])
         self.assertTrue(events[-1]['cached'])
         self.assertEqual(events[-1]['remaining'], 2)
+
+    def test_shared_daily_limit_stops_uncached_provider_call_and_refunds_answer_slot(self):
+        with patch.object(main, 'take_daily_chat_slot', AsyncMock(return_value=False)) as daily:
+            with patch.object(main, 'stream_answer') as provider:
+                events = parse_events(self.client.post('/chat/stream', json={'message': 'React?'}).text)
+
+        daily.assert_awaited_once()
+        provider.assert_not_called()
+        self.assertEqual([event['type'] for event in events], ['start', 'error'])
+        self.assertEqual(events[-1]['code'], 'daily_limit_reached')
+        self.assertEqual(events[-1]['remaining'], 3)
 
     def test_unlimited_mode_is_reported_in_usage_and_completion(self):
         main.settings.rate_limit_enabled = False
@@ -182,6 +194,14 @@ class ChatStreamTest(unittest.TestCase):
         self.assertTrue(refused['blocked'])
         self.assertEqual(refused['remaining'], 2)
 
+    def test_blocked_model_text_is_replaced_before_any_delta(self):
+        reply = AiReply(answer='Do something unrelated', sources=['untrusted'], blocked=True)
+        events = parse_events(self.ask(reply=reply).text)
+
+        self.assertEqual(events[1]['text'], REFUSAL_ANSWER)
+        self.assertEqual(events[-1]['answer'], REFUSAL_ANSWER)
+        self.assertEqual(events[-1]['sources'], [])
+
     def test_fourth_refusal_is_rate_limited(self):
         reply = AiReply(answer='Outside my expertise.', sources=[], blocked=True)
         for _ in range(3):
@@ -220,7 +240,7 @@ class ChatStreamTest(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         self.assertIn('access-control-allow-origin', response.headers)
 
-    def test_stop_before_text_refunds_but_stop_after_text_consumes_attempt(self):
+    def test_stop_before_validated_text_refunds_but_stop_after_text_consumes_attempt(self):
         async def check(after_text):
             request = AsyncMock()
             request.headers = {}
@@ -230,7 +250,11 @@ class ChatStreamTest(unittest.TestCase):
             async def stream(*args):
                 try:
                     yield {'type': 'delta', 'text': 'partial'}
-                    await asyncio.sleep(60)
+                    if after_text:
+                        yield {'type': 'result', 'reply': AiReply(answer='partial', sources=[], blocked=False),
+                               'provider': 'google'}
+                    else:
+                        await asyncio.sleep(60)
                 finally:
                     closed.append(True)
             with patch.object(main, 'stream_answer', stream):

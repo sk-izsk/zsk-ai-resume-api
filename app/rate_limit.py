@@ -22,6 +22,7 @@ Outcome = Literal["answer", "refusal", "failed"]
 MAX_CONTACT_MESSAGES = 5
 # For all visitors together, so an attack from many addresses can't bury the inbox either.
 MAX_DAILY_CONTACT_MESSAGES = 40
+DAILY_WINDOW_SECONDS = 86_400
 
 # ponytail: per-process fallback used only while Redis is unreachable; it resets on restart
 # and isn't shared between instances, which is fine for one Render instance.
@@ -141,8 +142,27 @@ async def take_contact_slot(redis: RedisClient, settings: Settings, ip: str) -> 
 async def take_daily_contact_slot(redis: RedisClient, settings: Settings) -> bool:
     if not settings.rate_limit_enabled:
         return True
-    count, _ = await _incr(redis, "rate-contact-day", 86_400)
-    return count <= MAX_DAILY_CONTACT_MESSAGES
+    return await _take_shared_daily_slot(redis, "rate-contact-day", MAX_DAILY_CONTACT_MESSAGES)
+
+
+async def take_daily_chat_slot(redis: RedisClient, settings: Settings) -> bool:
+    """Reserve one shared slot only when an uncached request is about to call an LLM."""
+    if not settings.rate_limit_enabled:
+        return True
+    return await _take_shared_daily_slot(redis, "rate-chat-day", settings.max_daily_uncached_chats)
+
+
+async def _take_shared_daily_slot(redis: RedisClient, key: str, maximum: int) -> bool:
+    # An in-memory fallback cannot enforce a shared budget across instances or restarts.
+    # Fail closed so a Redis outage cannot turn into uncapped provider costs or email.
+    try:
+        count, ttl = await redis.pipeline(["INCR", key], ["TTL", key])
+        if int(ttl) < 0:
+            await redis.command("EXPIRE", key, DAILY_WINDOW_SECONDS)
+        return int(count) <= maximum
+    except Exception as error:
+        logger.warning("Shared daily limit unavailable for %s: %s", key, error)
+        return False
 
 
 async def settle_request(redis: RedisClient, settings: Settings, ip: str, outcome: Outcome) -> RateLimitState:
